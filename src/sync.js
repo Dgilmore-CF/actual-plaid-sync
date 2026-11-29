@@ -4,17 +4,15 @@ import { config } from './config.js';
 import { decrypt } from './crypto.js';
 import {
   importTransactions, syncActual, backupBudget, findByImportedId,
-  updateTransaction, deleteTransaction, getTransactions,
+  updateTransaction, getTransactions,
 } from './actual.js';
 import { toActual, openingBalance, reconcile } from './transform.js';
 import { refreshItemBalances } from './reconciliation.js';
-import { removalAction } from './transaction-policy.js';
 import { normalizePlaidBalanceCents } from './account-sign.js';
 import { categorizeForImport } from './categories.js';
 import { findPendingCandidates, selectPendingMatch } from './lifecycle-matching.js';
 import { syncCoordinator } from './sync-coordinator.js';
 import { ACTIVE_MAPPING_SQL, eligibleItemIds as selectEligibleItemIds, runEligibleItems } from './item-eligibility.js';
-import { replacePendingActual, replaceTransactionMapping } from './lifecycle-actions.js';
 import { fetchTransactionChanges } from './plaid-pagination.js';
 import { importPlaidTransactionOnce } from './transaction-identity.js';
 import { classifySyncError } from './sync-error.js';
@@ -27,11 +25,6 @@ export function itemHasApprovedMapping(itemId) {
 
 export function eligibleItemIds() {
   return selectEligibleItemIds(db);
-}
-
-function recordReviewResolution(reviewId, action, details) {
-  db.prepare(`UPDATE review_queue SET resolved_at=CURRENT_TIMESTAMP,resolution=? WHERE id=? AND resolved_at IS NULL`).run(action, reviewId);
-  db.prepare(`INSERT INTO review_resolutions(review_id,action,details) VALUES(?,?,?)`).run(reviewId, action, JSON.stringify(details));
 }
 
 function queueReview(itemId, txId, reason, payload, mapping = {}) {
@@ -87,28 +80,6 @@ async function backfillTransactionMap(mappings) {
   }
 }
 
-function resolvePredecessorReviews(previousPlaidId, postedPlaidId, actualTransactionId, backup) {
-  const reviews = db.prepare(`
-    SELECT id FROM review_queue
-    WHERE resolved_at IS NULL AND reason='pending_to_posted_unmatched'
-      AND (plaid_transaction_id=? OR plaid_transaction_id=? OR actual_transaction_id=?)
-  `).all(previousPlaidId, postedPlaidId, actualTransactionId);
-  for (const review of reviews) {
-    recordReviewResolution(review.id, 'pending_replaced', { backup, actualTransactionIdSuffix: String(actualTransactionId).slice(-6) });
-  }
-}
-
-async function replacePendingInPlace(tx, mapping, actualTransaction, predecessorPlaidId) {
-  const { backup } = await replacePendingActual({
-    transaction: actualTransaction,
-    posted: tx,
-    createBackup: backupBudget,
-    update: updateTransaction,
-  });
-  replaceTransactionMapping(db, predecessorPlaidId, tx, mapping.actual_account_id, actualTransaction.id,
-    () => resolvePredecessorReviews(predecessorPlaidId, tx.transaction_id, actualTransaction.id, backup));
-}
-
 async function replacePending(tx, mapping, itemId) {
   const alreadyImported = await findByImportedId(mapping.actual_account_id, `plaid:${tx.transaction_id}`);
   const posted = {
@@ -119,20 +90,6 @@ async function replacePending(tx, mapping, itemId) {
   const old = tx.pending_transaction_id
     ? db.prepare('SELECT * FROM tx_map WHERE plaid_transaction_id=?').get(tx.pending_transaction_id)
     : null;
-
-  if (alreadyImported && old?.actual_transaction_id === alreadyImported.id) {
-    replaceTransactionMapping(db, tx.pending_transaction_id, tx, mapping.actual_account_id, alreadyImported.id,
-      () => resolvePredecessorReviews(tx.pending_transaction_id, tx.transaction_id, alreadyImported.id, null));
-    return;
-  }
-
-  if (!alreadyImported && old?.actual_transaction_id) {
-    const transaction = (await getTransactions(mapping.actual_account_id)).find(row => row.id === old.actual_transaction_id);
-    if (transaction && !transaction.cleared) {
-      await replacePendingInPlace(tx, mapping, transaction, tx.pending_transaction_id);
-      return;
-    }
-  }
 
   const rows = await getTransactions(mapping.actual_account_id);
   const alreadyPosted = new Set(db.prepare(`
@@ -146,12 +103,6 @@ async function replacePending(tx, mapping, itemId) {
     linkedToPosted: alreadyPosted.has(row.id),
   })), mapping.actual_account_id);
   const selected = selectPendingMatch(candidates);
-  if (selected.automatic && !alreadyImported) {
-    const predecessor = selected.candidate.imported_id.slice('plaid:'.length);
-    await replacePendingInPlace(tx, mapping, selected.candidate, predecessor);
-    return;
-  }
-
   queueReview(itemId, tx.transaction_id, 'pending_to_posted_unmatched', {
     posted: tx,
     candidates: candidates.slice(0, 5).map(({ candidate, analysis }) => ({
@@ -208,58 +159,13 @@ async function applyModified(tx, mapping, itemId) {
 async function applyRemoved(removed, itemId, mapping) {
   if (!mapping) return;
   const row = db.prepare('SELECT * FROM tx_map WHERE plaid_transaction_id=?').get(removed.transaction_id);
-  const action = removalAction(row);
-  if (action === 'ignore') {
-    const reason = removed.pending ? 'removed_pending' : 'posted_transaction_missing';
-    queueReview(itemId, removed.transaction_id, reason, {
-      plaidTransactionIdSuffix: String(removed.transaction_id).slice(-6),
-      account: mapping?.actual_account_name || mapping?.plaid_name || 'Unknown account',
-      payee: removed.merchant_name || removed.name || 'Unknown',
-      date: removed.date || null,
-      amountCents: Math.round(-Number(removed.amount || 0) * 100),
-      pending: Boolean(removed.pending),
-      cleared: !removed.pending,
-      importedIdSuffix: String(removed.transaction_id).slice(-6),
-      reason,
-    }, mapping || {});
-    return;
-  }
-  if (action === 'delete-pending') {
-    const actualRows = await getTransactions(row.actual_account_id);
-    const actual = actualRows.find(transaction => transaction.id === row.actual_transaction_id);
-    const reviewId = queueReview(itemId, removed.transaction_id, 'removed_pending', {
-      plaidTransactionIdSuffix: String(removed.transaction_id).slice(-6),
-      actualTransactionIdSuffix: String(row.actual_transaction_id).slice(-6),
-      account: mapping.actual_account_name || mapping.plaid_name,
-      payee: actual?.payee_name || removed.merchant_name || removed.name || 'Unknown',
-      date: actual?.date || removed.date || null,
-      amountCents: Number(actual?.amount ?? Math.round(-Number(removed.amount || 0) * 100)),
-      pending: true,
-      cleared: Boolean(actual?.cleared),
-      category: actual?.category || null,
-      importedIdSuffix: String(actual?.imported_id || `plaid:${removed.transaction_id}`).slice(-6),
-      reason: 'removed_pending',
-    }, row);
-    const backup = await backupBudget();
-    await deleteTransaction(row.actual_transaction_id);
-    db.prepare('DELETE FROM tx_map WHERE plaid_transaction_id=?').run(removed.transaction_id);
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      recordReviewResolution(reviewId, 'pending_removed', { backup });
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-    return;
-  }
-
+  const reason = removed.pending ? 'removed_pending' : row ? 'removed_posted' : 'posted_transaction_missing';
   const actualRows = row?.actual_account_id ? await getTransactions(row.actual_account_id) : [];
-  const actual = actualRows.find(transaction => transaction.id === row.actual_transaction_id);
+  const actual = actualRows.find(transaction => transaction.id === row?.actual_transaction_id);
   const payload = {
     plaidTransactionIdSuffix: String(removed.transaction_id).slice(-6),
     actualTransactionIdSuffix: row?.actual_transaction_id ? String(row.actual_transaction_id).slice(-6) : null,
-    account: mapping?.actual_account_name || mapping?.plaid_name || 'Unknown account',
+    account: mapping.actual_account_name || mapping.plaid_name || 'Unknown account',
     payee: actual?.payee_name || removed.merchant_name || removed.name || 'Unknown',
     date: actual?.date || removed.date || null,
     amountCents: Number(actual?.amount ?? Math.round(-Number(removed.amount || 0) * 100)),
@@ -267,11 +173,11 @@ async function applyRemoved(removed, itemId, mapping) {
     cleared: Boolean(actual?.cleared ?? !removed.pending),
     category: actual?.category || null,
     importedIdSuffix: String(actual?.imported_id || `plaid:${removed.transaction_id}`).slice(-6),
-    reason: 'removed_posted',
+    reason,
     posted: removed,
   };
   db.prepare('UPDATE tx_map SET user_review=1,updated_at=CURRENT_TIMESTAMP WHERE plaid_transaction_id=?').run(removed.transaction_id);
-  queueReview(itemId, removed.transaction_id, 'removed_posted', payload, row || mapping || {});
+  queueReview(itemId, removed.transaction_id, reason, payload, row || mapping);
 }
 
 export async function previewInitial(plaidAccountId) {
