@@ -4,7 +4,7 @@ Actual Plaid Sync imports Plaid transaction activity into an Actual Budget, keep
 
 ## Release status
 
-Production remains configured for immutable release `0.2.4` (`ghcr.io/dgilmore-cf/actual-plaid-sync:0.2.4`); the companion is temporarily stopped while sync failures are investigated. Release `0.2.5` is published but not deployed. A guarded `0.2.6` candidate keeps scheduled/webhook sync off by default and requires manual review for transaction lifecycle changes. Failed-run records include SQLite parameter-binding errors; the exact failing stage remains unknown. Do not treat Plaid Item health as proof that transaction sync or reconciliation is healthy.
+Production is running immutable release `0.2.6` with scheduled and webhook sync paused; manual sync remains available. A local `0.2.7` candidate fixes the reconciliation query that caused the observed SQLite parameter-binding failure. The latest controlled run failed at reconciliation after processing changes; it added 8 `tx_map` rows and 7 Production reviews. The Actual ledger has not been re-compared after that run, so its current state is not certified. A fresh backup is required before deploying 0.2.7. Do not treat Plaid Item health as proof that transaction sync or reconciliation is healthy.
 
 ## Product and architecture
 
@@ -180,17 +180,17 @@ CI runs syntax checks, Node tests, and the production dependency audit. Security
 
 ## Release lifecycle
 
-1. Verify the 0.2.6 release issue and related sync-diagnosis work; implement on a release branch from current `main`.
+1. Verify the 0.2.7 release issue and related sync-diagnosis work; implement on a release branch from current `main`.
 2. Run `npm ci`, `npm run ci`, and `npm audit --omit=dev --audit-level=high`; review the complete diff and security scan.
 3. Open a PR referencing #20 and any additional issues. Require CI and Security checks.
-4. Merge only after review. Create the new immutable `v0.2.6` tag only once; never force-push or rewrite published tags.
+4. Merge only after review. Create the new immutable `v0.2.7` tag only once; never force-push or rewrite published tags.
 5. The tag workflow validates package/tag version, tests and scans source, creates and verifies the ZIP, SHA-256 file, and Git bundle, attaches them to the GitHub Release, and publishes ARM64/AMD64 images.
 6. Verify backups and the ARM64 image. Request explicit Production deployment approval, then validate health, reconciliation, two no-change syncs, scheduler, and signed webhook behavior.
 7. Record root cause, modules, migrations, tests, Production results, deployment date, and limitations on the issue. Close it only after Production validation.
 
 ## Roadmap
 
-Each item has its own issue and is not promised for 0.2.6:
+Each item has its own issue and is not promised for 0.2.7:
 
 - Investment transaction support [#16]
 - Optional posted-removal policies [#17]
