@@ -93,6 +93,7 @@ app.get('/api/status', auth, async (_request, response, next) => {
     response.json({
       version: appVersion,
       plaidEnvironment: config.plaidEnv,
+      syncAutomationEnabled: config.syncAutomationEnabled,
       actualAccounts: await listAccounts(),
       items: db.prepare('SELECT item_id,institution_name,last_sync_at,last_error FROM items').all().map(itemStatus),
       mappings: db.prepare('SELECT * FROM mappings').all(),
@@ -437,7 +438,7 @@ app.post('/webhooks/plaid', async (request, response) => {
     if (db.prepare('SELECT 1 FROM webhook_events WHERE event_key=?').get(eventKey)) return response.sendStatus(200);
     db.prepare('INSERT INTO webhook_events(event_key) VALUES(?)').run(eventKey);
     response.sendStatus(200);
-    if (request.body?.item_id) {
+    if (config.syncAutomationEnabled && request.body?.item_id) {
       syncItem(request.body.item_id, { source: 'webhook' }).catch(() => {});
     }
   } catch {
@@ -465,14 +466,16 @@ const server = app.listen(config.port, () => console.log(`Actual Plaid Sync ${ap
 process.on('uncaughtExceptionMonitor', (error, origin) => {
   console.error(JSON.stringify(uncaughtExceptionSummary(error, origin)));
 });
-const scheduler = setInterval(() => syncAll({ source: 'scheduled' }).catch(() => {}), config.syncMinutes * 60000);
-scheduler.unref();
+const scheduler = config.syncAutomationEnabled
+  ? setInterval(() => syncAll({ source: 'scheduled' }).catch(() => {}), config.syncMinutes * 60000)
+  : null;
+scheduler?.unref();
 
 let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
-  clearInterval(scheduler);
+  if (scheduler) clearInterval(scheduler);
   await new Promise(resolve => server.close(resolve));
   await waitForSyncs();
   await shutdown();

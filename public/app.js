@@ -58,6 +58,9 @@ function render() {
   $('#auth').classList.add('hidden');
   $('#appShell').classList.remove('hidden');
   $('#meta').textContent = `${state.version} | ${state.plaidEnvironment}`;
+  const automationEnabled = state.syncAutomationEnabled === true;
+  $('#automationBadge').textContent = automationEnabled ? 'Auto-sync on' : 'Auto-sync paused';
+  $('#automationBadge').className = `badge ${automationEnabled ? 'good' : 'warn'}`;
   $('#reviewCount').textContent = String(state.reviewCounts?.productionOpen || 0);
   const reconciled = active.filter(mapping => reconciledStatus(mapping.reconciliation_explanation || mapping.reconciliation_status)).length;
   const productionReviews = Number(state.reviewCounts?.productionOpen || 0);
@@ -81,7 +84,7 @@ function render() {
   }).join('') || '<div class="empty-state"><strong>No mapped accounts yet</strong><p>Connect an institution and map an account to start seeing its reconciliation health here.</p></div>';
   renderConnections();
   renderReviews();
-  $('#system').innerHTML = `<span class="system-icon">${icons.check}</span><div class="system-copy"><strong>Sync service</strong><span>Version ${escapeHtml(state.version)} · ${escapeHtml(state.plaidEnvironment)} environment</span></div><span class="badge info">Connected</span>`;
+  $('#system').innerHTML = `<span class="system-icon">${icons.check}</span><div class="system-copy"><strong>Sync service</strong><span>Version ${escapeHtml(state.version)} · ${escapeHtml(state.plaidEnvironment)} environment · ${automationEnabled ? 'Automatic sync enabled' : 'Automatic sync paused; manual sync remains available'}</span></div><span class="badge ${automationEnabled ? 'good' : 'warn'}">${automationEnabled ? 'Automation on' : 'Automation paused'}</span>`;
   bindDashboardActions();
 }
 
@@ -167,9 +170,12 @@ function renderReviewDetails(review) {
       ${!(payload.candidates || []).length ? `<button class="button button-secondary" data-review-investigate="${review.id}">Find pending candidates</button>` : ''}
       <div class="account-actions"><button class="button button-secondary" data-review-action="keep_both" data-review-id="${review.id}">Keep both</button><button class="button button-quiet" data-review-action="no_match" data-review-id="${review.id}">No matching pending transaction</button></div></div>`;
   }
+  const canDeleteReviewedTransaction = ['removed_posted', 'removed_pending'].includes(review.reason)
+    && Boolean(payload.actualTransactionIdSuffix);
+  const deleteLabel = review.reason === 'removed_pending' ? 'Delete removed pending transaction' : 'Delete reviewed transaction';
   return `<div class="review-details"><p>Account: ${escapeHtml(payload.account || review.account)} | Payee: ${escapeHtml(payload.payee || 'Unknown')} | Date: ${escapeHtml(payload.date || 'Unknown')} | Amount: ${money(payload.amountCents)} | Pending: ${Boolean(payload.pending)} | Cleared: ${Boolean(payload.cleared)} | Category: ${escapeHtml(payload.category || 'Uncategorized')}</p>
     <p>Plaid ID suffix ${escapeHtml(payload.plaidTransactionIdSuffix || '')} | Actual ID suffix ${escapeHtml(payload.actualTransactionIdSuffix || '')} | Imported ID suffix ${escapeHtml(payload.importedIdSuffix || '')} | Reason ${escapeHtml(payload.reason || review.reason)}</p>
-    ${review.resolved_at ? '' : `<div class="account-actions"><button class="button button-secondary" data-review-action="keep" data-review-id="${review.id}">Keep</button>${review.reason === 'removed_posted' ? `<button class="button button-quiet" data-review-action="delete" data-review-id="${review.id}">Delete reviewed transaction</button>` : ''}<button class="button button-quiet" data-review-action="resolve" data-review-id="${review.id}">Resolve without ledger change</button></div>`}</div>`;
+    ${review.resolved_at ? '' : `<div class="account-actions"><button class="button button-secondary" data-review-action="keep" data-review-id="${review.id}">Keep</button>${canDeleteReviewedTransaction ? `<button class="button button-quiet" data-review-action="delete" data-review-id="${review.id}">${escapeHtml(deleteLabel)}</button>` : ''}<button class="button button-quiet" data-review-action="resolve" data-review-id="${review.id}">Resolve without ledger change</button></div>`}</div>`;
 }
 
 function renderReviews() {
@@ -401,7 +407,12 @@ function bindReviewActions() {
         const review = state.reviews.find(item => item.id === Number(button.dataset.reviewId));
         const payload = review?.payload || {};
         const details = { account: payload.account || review.account, payee: payload.payee || '', date: payload.date || '', amountCents: Number(payload.amountCents || 0) };
-        modal('Delete reviewed transaction', `This is a posted transaction. It will not be deleted automatically. Account: ${details.account}; payee: ${details.payee}; date: ${details.date}; amount: ${money(details.amountCents)}. An Actual backup is created first. Type DELETE REVIEWED TRANSACTION.`, async value => {
+        const isPending = review.reason === 'removed_pending';
+        const title = isPending ? 'Delete removed pending transaction' : 'Delete reviewed posted transaction';
+        const warning = isPending
+          ? 'This is an uncleared pending transaction. It will only be deleted after an Actual backup and your explicit confirmation.'
+          : 'This is a posted transaction and will not be deleted automatically. It will only be deleted after an Actual backup and your explicit confirmation.';
+        modal(title, `${warning} Account: ${details.account}; payee: ${details.payee}; date: ${details.date}; amount: ${money(details.amountCents)}. Type DELETE REVIEWED TRANSACTION.`, async value => {
           if (value !== 'DELETE REVIEWED TRANSACTION') throw new Error('Confirmation phrase does not match');
           output(await resolveReview(button, action, { confirmation: value, confirmedDetails: details }));
           await refresh();

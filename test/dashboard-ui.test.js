@@ -21,7 +21,16 @@ test('connection status keeps reconnect conditional on Plaid reauthentication', 
   assert.match(app, /plaidStatus === 'reauth_required' \? `<button[^`]*data-reconnect=/);
   assert.match(app, /data-plaid-status=/);
   assert.match(html, /Check Plaid status first/);
+  assert.match(html, /id="automationBadge"/);
+  assert.match(app, /Automatic sync paused; manual sync remains available/);
   assert.match(app, /Plaid health is separate from transaction sync and reconciliation/);
+});
+
+test('removed pending transactions require an explicit review action', () => {
+  const app = read('../public/app.js');
+  assert.match(app, /removed_pending/);
+  assert.match(app, /Delete removed pending transaction/);
+  assert.match(app, /an Actual backup and your explicit confirmation/);
 });
 
 test('dashboard styles cover connection, account, review, and status surfaces', () => {
