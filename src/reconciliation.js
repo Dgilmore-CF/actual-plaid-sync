@@ -6,6 +6,7 @@ import { dollarsToCents, reconciliationDifference } from './money.js';
 import { calculateActualBalanceModel, determineStatus, explainStatus } from './balance-model.js';
 import { normalizePlaidBalanceCents } from './account-sign.js';
 import { sanitizeDiagnostic } from './diagnostics.js';
+import { loadBalanceRefreshItem, recentSyncCounts } from './reconciliation-queries.js';
 
 const LIFECYCLE_REASONS = ['pending_to_posted_unmatched', 'removed_posted', 'posted_transaction_missing'];
 const safeItemError = value => !value ? null
@@ -17,12 +18,6 @@ function lifecycleReviewCount(accountId) {
   return db.prepare(`SELECT COUNT(*) AS count FROM review_queue
     WHERE actual_account_id=? AND reason IN (${placeholders}) AND resolved_at IS NULL AND archived_at IS NULL`)
     .get(accountId, ...LIFECYCLE_REASONS).count;
-}
-
-function recentCounts(itemId) {
-  return db.prepare(`SELECT COALESCE(SUM(added),0) AS added,COALESCE(SUM(modified),0) AS modified,
-    COALESCE(SUM(removed),0) AS removed FROM sync_runs
-    WHERE item_id=? AND started_at>=datetime('now','-7 days')`).get(itemId);
 }
 
 function detailsFor(mapping, item, plaidAccount, transactions, actualApiBalanceCents) {
@@ -43,7 +38,7 @@ function detailsFor(mapping, item, plaidAccount, transactions, actualApiBalanceC
   const history = db.prepare('SELECT transaction_count FROM imports WHERE plaid_account_id=? ORDER BY id DESC LIMIT 1').get(mapping.plaid_account_id);
   const historyReady = Boolean(mapping.initial_import_complete && history);
   const openLifecycleReviewCount = lifecycleReviewCount(mapping.actual_account_id);
-  const counts = recentCounts(item.item_id);
+  const counts = recentSyncCounts(db, item.item_id);
   const explanationStatus = explainStatus({
     postedDifferenceCents: postedReconciliationDifferenceCents,
     remainingAfterPendingCents,
@@ -89,7 +84,7 @@ function detailsFor(mapping, item, plaidAccount, transactions, actualApiBalanceC
 }
 
 export async function refreshItemBalances(itemId) {
-  const item = db.prepare('SELECT access_token_enc,last_error FROM items WHERE item_id=?').get(itemId);
+  const item = loadBalanceRefreshItem(db, itemId);
   if (!item) throw new Error('Unknown Plaid Item');
   const eligible = db.prepare(`SELECT 1 FROM mappings WHERE item_id=?
     AND enabled=1 AND initial_import_complete=1 AND actual_account_id IS NOT NULL LIMIT 1`).get(itemId);
